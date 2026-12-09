@@ -61,21 +61,16 @@ func (s *BatchScanner) Scan() bool {
 	}
 
 	for s.scanner.Scan() {
-		line := strings.TrimSpace(s.scanner.Text())
-		if len(line) == 0 {
+		line := s.scanner.Text()
+		if isBlankString(line) {
 			continue
 		}
 
-		segType := line
-		if len(segType) > 3 {
-			segType = line[:3]
-		}
-
-		switch segType {
-		case "FHS", "BHS", "BTS", "FTS":
+		switch {
+		case isBatchWrapperSegment(line):
 			// Skip batch and file headers/trailers.
 			continue
-		case "MSH":
+		case isMSHSegment(line):
 			if s.current.Len() > 0 {
 				msg, err := Parse(s.current.String())
 				if err != nil {

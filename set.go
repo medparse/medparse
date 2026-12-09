@@ -177,6 +177,7 @@ func rebuildComponentValue(c *Component, enc EncodingChars) {
 func emptyField() Field {
 	return Field{
 		Value:      "",
+		State:      StateEmpty,
 		Components: []Component{emptyComponent()},
 	}
 }
@@ -185,6 +186,8 @@ func emptyField() Field {
 func emptyComponent() Component {
 	return Component{
 		Value:         "",
+		State:         StateEmpty,
 		SubComponents: []string{""},
+		SubStates:     []FieldState{StateEmpty},
 	}
 }

@@ -3,6 +3,7 @@ package medparse
 import (
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Escape encodes special characters in a string into standard HL7v2 escape sequences.
@@ -183,7 +184,7 @@ func decodeEscapesWithPolicy(value string, enc *EncodingChars, policy EscapePoli
 				if len(seq) > 1 && seq[0] == 'X' {
 					hexStr := seq[1:]
 					decoded, ok := decodeHexBytes(hexStr)
-					if !ok {
+					if !ok || !utf8.Valid(decoded) {
 						if policy == EscapeStrict {
 							return "", &ParseError{
 								Code:         ErrCodeInvalidEscape,
@@ -191,7 +192,7 @@ func decodeEscapesWithPolicy(value string, enc *EncodingChars, policy EscapePoli
 								SegmentIndex: -1,
 							}
 						}
-						// Lenient: preserve malformed sequence literally rather than silently dropping bytes.
+						// Lenient: preserve malformed/non-UTF-8 hex sequence literally rather than silently dropping or injecting invalid UTF-8 bytes.
 						result = append(result, esc)
 						result = append(result, seq...)
 						result = append(result, esc)

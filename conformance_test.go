@@ -188,7 +188,17 @@ func TestConformance_SplitBeforeUnescapeAndStrictEscapes(t *testing.T) {
 		t.Errorf("OBX-5 = %q, want 'a|b\\nc\\nd\\\\e'", obx5.Text)
 	}
 
-	// Malformed escapes: preserved in lenient, rejected in strict.
+	// Valid multi-byte UTF-8 hex escape decodes in both lenient and strict modes.
+	utf8Hex := "MSH|^~\\&|S|F|R|F|20230101||ORU^R01|1|P|2.5\rOBX|1|TX|NOTE||JOS\\XC3A9\\"
+	lenientUTF8, err := Parse(utf8Hex)
+	if err != nil {
+		t.Fatalf("lenient failed on valid UTF-8 hex: %v", err)
+	}
+	if got, _ := lenientUTF8.GetValue("OBX-5"); got.Text != "JOSé" {
+		t.Errorf("valid UTF-8 hex decoded to %q, want 'JOSé'", got.Text)
+	}
+
+	// Malformed or non-UTF-8 hex escapes: preserved in lenient, rejected in strict.
 	badHex := "MSH|^~\\&|S|F|R|F|20230101||ORU^R01|1|P|2.5\rOBX|1|TX|NOTE||bad\\XZZ\\end"
 	lenientMsg, err := Parse(badHex)
 	if err != nil {
@@ -198,9 +208,24 @@ func TestConformance_SplitBeforeUnescapeAndStrictEscapes(t *testing.T) {
 		t.Errorf("lenient corrupted malformed hex to %q", got.Text)
 	}
 
+	loneLatin1Hex := "MSH|^~\\&|S|F|R|F|20230101||ORU^R01|1|P|2.5\rOBX|1|TX|NOTE||JOS\\XE9\\"
+	lenientLone, err := Parse(loneLatin1Hex)
+	if err != nil {
+		t.Fatalf("lenient failed on non-UTF-8 hex: %v", err)
+	}
+	if got, _ := lenientLone.GetValue("OBX-5"); got.Text != "JOS\\XE9\\" {
+		t.Errorf("lenient injected invalid UTF-8 from \\XE9\\: %q", got.Text)
+	}
+
 	strictParser, _ := NewParser(ParseOptions{Escapes: EscapeStrict})
+	if strictUTF8, err := strictParser.ParseString(utf8Hex); err != nil {
+		t.Errorf("strict failed on valid UTF-8 hex: %v", err)
+	} else if got, _ := strictUTF8.GetValue("OBX-5"); got.Text != "JOSé" {
+		t.Errorf("strict valid UTF-8 hex decoded to %q, want 'JOSé'", got.Text)
+	}
 	for _, tc := range []string{
 		badHex,
+		loneLatin1Hex,
 		"MSH|^~\\&|S|F|R|F|20230101||ORU^R01|1|P|2.5\rOBX|1|TX|NOTE||unterminated\\",
 		"MSH|^~\\&|S|F|R|F|20230101||ORU^R01|1|P|2.5\rOBX|1|TX|NOTE||empty\\\\here",
 		"MSH|^~\\&|S|F|R|F|20230101||ORU^R01|1|P|2.5\rOBX|1|TX|NOTE||unknown\\Q\\seq",

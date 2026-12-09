@@ -23,6 +23,20 @@ import (
 //	msg.Get("OBX(1)-5")     → second OBX's field 5
 //	msg.Get("PID-3(1)-1")   → second PID-3 repetition's first component
 func (m *Message) Get(path string) (string, error) {
+	if strings.ContainsRune(path, '[') {
+		cp, err := CompilePath(path)
+		if err != nil {
+			return "", err
+		}
+		v, err := cp.Eval(m)
+		if err != nil {
+			return "", err
+		}
+		if v.State == StateAbsent {
+			return "", &KeyError{Name: path}
+		}
+		return v.Raw, nil
+	}
 	parts := splitTerserPath(path)
 	if len(parts) == 0 {
 		return "", &ParseError{Msg: "empty terser path"}
@@ -112,12 +126,90 @@ func (m *Message) Get(path string) (string, error) {
 	return comp.SubComponent(subIdx)
 }
 
+// GetValue returns the state-aware Value (distinguishing absent, empty, explicit null "",
+// and present values) using Terser path syntax, including filtered predicates such as
+// "PID-3[5=MR]-1" and dot/dash components such as "OBR-16.2".
+func (m *Message) GetValue(path string) (Value, error) {
+	cp, err := CompilePath(path)
+	if err != nil {
+		return Value{}, err
+	}
+	return cp.Eval(m)
+}
+
+// GetAllValues returns all matching state-aware Values across segment and field repetitions.
+func (m *Message) GetAllValues(path string) ([]Value, error) {
+	cp, err := CompilePath(path)
+	if err != nil {
+		return nil, err
+	}
+	return cp.EvalAll(m)
+}
+
+// GetTimestamp parses an HL7v2 timestamp at path using the Message's configured facility
+// DefaultLocation, preserving exact HL7 precision without fabricating midnight.
+func (m *Message) GetTimestamp(path string) (Timestamp, error) {
+	v, err := m.GetValue(path)
+	if err != nil {
+		return Timestamp{}, err
+	}
+	if v.State == StateExplicitNull {
+		return Timestamp{}, &ParseError{Code: ErrCodeExplicitNull, Msg: "explicit null timestamp", SegmentIndex: -1}
+	}
+	if v.State != StatePresent {
+		return Timestamp{}, &ParseError{Code: ErrCodeInvalidTimestamp, Msg: "missing timestamp value", SegmentIndex: -1}
+	}
+	return ParseHL7Timestamp(v.Text, m.defaultLocation)
+}
+
+// GetStructuredNumeric parses an HL7v2 SN or inline comparator/range numeric value at path.
+func (m *Message) GetStructuredNumeric(path string) (StructuredNumeric, error) {
+	cp, err := CompilePath(path)
+	if err != nil {
+		return StructuredNumeric{}, err
+	}
+	ptrs := make([]*Segment, len(m.Segments))
+	for i := range m.Segments {
+		ptrs[i] = &m.Segments[i]
+	}
+	f := cp.EvalField(ptrs)
+	if f == nil {
+		return StructuredNumeric{}, &ParseError{Code: ErrCodeInvalidNumeric, Msg: "missing numeric field", SegmentIndex: -1}
+	}
+	if cp.compIdx > 0 {
+		v := extractValueFromField(f, cp.compIdx, cp.subIdx)
+		if v.State == StateExplicitNull {
+			return StructuredNumeric{}, &ParseError{Code: ErrCodeExplicitNull, Msg: "explicit null numeric value", SegmentIndex: -1}
+		}
+		if v.State != StatePresent {
+			return StructuredNumeric{}, &ParseError{Code: ErrCodeInvalidNumeric, Msg: "missing numeric value", SegmentIndex: -1}
+		}
+		return ParseStructuredNumeric(v.Text)
+	}
+	return ParseStructuredNumericField(f)
+}
+
 // GetAll returns all values matching the path across segment and field repetitions.
 //
 // Examples:
 //   - msg.GetAll("OBX-5")   → returns field 5 for each OBX segment
 //   - msg.GetAll("PID-3-1") → returns component 1 for each repetition of PID-3
 func (m *Message) GetAll(path string) ([]string, error) {
+	if strings.ContainsRune(path, '[') {
+		cp, err := CompilePath(path)
+		if err != nil {
+			return nil, err
+		}
+		vals, err := cp.EvalAll(m)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]string, len(vals))
+		for i, v := range vals {
+			out[i] = v.Raw
+		}
+		return out, nil
+	}
 	parts := splitTerserPath(path)
 	if len(parts) == 0 {
 		return nil, &ParseError{Msg: "empty terser path"}

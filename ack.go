@@ -21,6 +21,12 @@ func (m *Message) ACK(code, text string) (string, error) {
 // Swaps sender and receiver applications and facilities, preserves version
 // and processing ID, and generates an MSA segment referencing this message's control ID.
 func (m *Message) BuildACK(code, text string) (*Message, error) {
+	return m.BuildACKAt(code, text, time.Now())
+}
+
+// BuildACKAt creates an ACK response *Message using an explicit clock timestamp
+// so callers that require deterministic/clock-pure execution can inject time.
+func (m *Message) BuildACKAt(code, text string, at time.Time) (*Message, error) {
 	msh, err := m.Segment("MSH")
 	if err != nil {
 		return nil, err
@@ -42,7 +48,7 @@ func (m *Message) BuildACK(code, text string) (*Message, error) {
 	procID := fieldVal(11, "P")
 	version := fieldVal(12, "2.5")
 
-	now := time.Now().Format("20060102150405")
+	now := at.Format("20060102150405")
 	ackControlID := "ACK" + controlID
 
 	ack := &Message{
@@ -53,18 +59,24 @@ func (m *Message) BuildACK(code, text string) (*Message, error) {
 	// MSH-1
 	mshSeg.Fields = append(mshSeg.Fields, Field{
 		Value: string(m.Enc.FieldSep),
+		State: StatePresent,
 		Components: []Component{{
 			Value:         string(m.Enc.FieldSep),
+			State:         StatePresent,
 			SubComponents: []string{string(m.Enc.FieldSep)},
+			SubStates:     []FieldState{StatePresent},
 		}},
 	})
 	// MSH-2
 	encStr := string([]byte{m.Enc.ComponentSep, m.Enc.RepetitionSep, m.Enc.EscapeChar, m.Enc.SubComponentSep})
 	mshSeg.Fields = append(mshSeg.Fields, Field{
 		Value: encStr,
+		State: StatePresent,
 		Components: []Component{{
 			Value:         encStr,
+			State:         StatePresent,
 			SubComponents: []string{encStr},
+			SubStates:     []FieldState{StatePresent},
 		}},
 	})
 

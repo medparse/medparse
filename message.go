@@ -13,6 +13,60 @@ import (
 	"time"
 )
 
+// FieldState distinguishes absent, empty, explicitly-nulled (""), and populated
+// HL7v2 elements in accordance with HL7v2 null semantics.
+type FieldState uint8
+
+const (
+	// StateAbsent indicates the segment, repetition, field, component, or
+	// sub-component does not exist in the message.
+	StateAbsent FieldState = iota
+
+	// StateEmpty indicates an empty slot (e.g. || or ^^) that conveys no value
+	// and preserves existing target values per HL7v2 rules.
+	StateEmpty
+
+	// StateExplicitNull indicates the HL7v2 explicit delete/null literal "".
+	StateExplicitNull
+
+	// StatePresent indicates a populated non-empty value.
+	StatePresent
+)
+
+// String returns the canonical string name of the FieldState.
+func (s FieldState) String() string {
+	switch s {
+	case StateAbsent:
+		return "absent"
+	case StateEmpty:
+		return "empty"
+	case StateExplicitNull:
+		return "explicit_null"
+	case StatePresent:
+		return "present"
+	default:
+		return "unknown"
+	}
+}
+
+// Value is a state-aware HL7v2 element value returned by GetValue and CompiledPath.Eval.
+// For StateExplicitNull, Text is "" while Raw is "\"\"" and IsExplicitNull() is true.
+type Value struct {
+	Text  string     `json:"text"`
+	Raw   string     `json:"raw,omitempty"`
+	State FieldState `json:"state"`
+}
+
+// IsExplicitNull reports whether the element carried the HL7v2 explicit null literal "".
+func (v Value) IsExplicitNull() bool {
+	return v.State == StateExplicitNull
+}
+
+// IsPresent reports whether the element carried a non-empty present value.
+func (v Value) IsPresent() bool {
+	return v.State == StatePresent
+}
+
 // EncodingChars holds the HL7v2 encoding characters extracted from the MSH segment.
 type EncodingChars struct {
 	FieldSep        byte
@@ -36,8 +90,10 @@ func DefaultEncodingChars() EncodingChars {
 // Component represents a single component within an HL7v2 field.
 // Components may contain sub-components separated by '&'.
 type Component struct {
-	Value         string   `json:"value"`
-	SubComponents []string `json:"sub_components"`
+	Value         string       `json:"value"`
+	SubComponents []string     `json:"sub_components"`
+	State         FieldState   `json:"state,omitempty"`
+	SubStates     []FieldState `json:"sub_states,omitempty"`
 }
 
 // SubComponent returns the sub-component at a 1-based index.
@@ -46,6 +102,25 @@ func (c *Component) SubComponent(index int) (string, error) {
 		return "", &IndexError{Type: "sub-component", Index: index, Max: len(c.SubComponents)}
 	}
 	return c.SubComponents[index-1], nil
+}
+
+// SubComponentState returns the FieldState of the sub-component at a 1-based index.
+func (c *Component) SubComponentState(index int) FieldState {
+	if index < 1 || index > len(c.SubComponents) {
+		return StateAbsent
+	}
+	if index-1 < len(c.SubStates) {
+		return c.SubStates[index-1]
+	}
+	return classifyRawState(c.SubComponents[index-1])
+}
+
+// IsExplicitNull reports whether the component carried HL7v2 explicit null "".
+func (c *Component) IsExplicitNull() bool {
+	if c.State != 0 {
+		return c.State == StateExplicitNull
+	}
+	return c.Value == `""`
 }
 
 // String returns the component value.
@@ -67,6 +142,56 @@ type Field struct {
 	Value       string      `json:"value"`
 	Components  []Component `json:"components"`
 	Repetitions []Field     `json:"repetitions,omitempty"`
+	State       FieldState  `json:"state,omitempty"`
+}
+
+// IsExplicitNull reports whether the field carried the HL7v2 explicit null literal "".
+func (f *Field) IsExplicitNull() bool {
+	if f.State != 0 {
+		return f.State == StateExplicitNull
+	}
+	return f.Value == `""`
+}
+
+// IsEmpty reports whether the field is absent or empty (not explicit null and not present).
+func (f *Field) IsEmpty() bool {
+	if f.State != 0 {
+		return f.State == StateAbsent || f.State == StateEmpty
+	}
+	return f.Value == ""
+}
+
+// RepetitionCount returns the number of repetitions in this field (at least 1 unless absent).
+func (f *Field) RepetitionCount() int {
+	if len(f.Repetitions) > 0 {
+		return len(f.Repetitions)
+	}
+	return 1
+}
+
+// RepetitionSlice returns all repetitions as a slice. If the field did not repeat on
+// the wire, it returns a single-element slice containing a copy of the field.
+func (f *Field) RepetitionSlice() []Field {
+	if len(f.Repetitions) > 0 {
+		out := make([]Field, len(f.Repetitions))
+		copy(out, f.Repetitions)
+		return out
+	}
+	return []Field{*f}
+}
+
+// Repetition returns the repetition at a 0-based index uniformly for single and repeating fields.
+func (f *Field) Repetition(index int) (*Field, error) {
+	if len(f.Repetitions) > 0 {
+		if index < 0 || index >= len(f.Repetitions) {
+			return nil, &IndexError{Type: "field repetition", Index: index, Max: len(f.Repetitions)}
+		}
+		return &f.Repetitions[index], nil
+	}
+	if index != 0 {
+		return nil, &IndexError{Type: "field repetition", Index: index, Max: 1}
+	}
+	return f, nil
 }
 
 // Component returns the component at a 1-based index.
@@ -197,9 +322,11 @@ func (s *Segment) Encode(enc EncodingChars) string {
 
 // Message represents a parsed HL7v2 message.
 type Message struct {
-	Raw      string        `json:"-"`
-	Segments []Segment     `json:"segments"`
-	Enc      EncodingChars `json:"-"`
+	Raw                  string        `json:"-"`
+	Segments             []Segment     `json:"segments"`
+	Enc                  EncodingChars `json:"-"`
+	TranscodedFromLatin1 bool          `json:"-"`
+	defaultLocation      *time.Location
 }
 
 // NewMessage creates a new HL7v2 message with an initialized MSH segment.
@@ -254,9 +381,11 @@ func NewMessage(eventType, triggerEvent string, version ...string) *Message {
 // Clone creates a deep copy of the message.
 func (m *Message) Clone() *Message {
 	clone := &Message{
-		Raw:      m.Raw,
-		Enc:      m.Enc,
-		Segments: make([]Segment, len(m.Segments)),
+		Raw:                  m.Raw,
+		Enc:                  m.Enc,
+		TranscodedFromLatin1: m.TranscodedFromLatin1,
+		defaultLocation:      m.defaultLocation,
+		Segments:             make([]Segment, len(m.Segments)),
 	}
 	for i, seg := range m.Segments {
 		clone.Segments[i] = Segment{
@@ -273,13 +402,16 @@ func (m *Message) Clone() *Message {
 func cloneField(f *Field) Field {
 	cf := Field{
 		Value: f.Value,
+		State: f.State,
 	}
 	if len(f.Components) > 0 {
 		cf.Components = make([]Component, len(f.Components))
 		for k, c := range f.Components {
 			cf.Components[k] = Component{
 				Value:         c.Value,
+				State:         c.State,
 				SubComponents: append([]string(nil), c.SubComponents...),
+				SubStates:     append([]FieldState(nil), c.SubStates...),
 			}
 		}
 	}

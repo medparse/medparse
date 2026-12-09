@@ -113,3 +113,27 @@ func BenchmarkBatchScanner(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkParse1000OBR(b *testing.B) {
+	var buf strings.Builder
+	buf.WriteString("MSH|^~\\&|LAB|HOSP|R|F|20230101120000||ORU^R01|1|P|2.5.1\r")
+	buf.WriteString("PID|1||MRN123^^^MR||DOE^JOHN^M||19800101|M")
+	for i := 0; i < 1000; i++ {
+		buf.WriteString(fmt.Sprintf("\rOBR|%d|ORD%d||PANEL-%d^Panel^LN||20230101120000|||||||||1234^SMITH^JANE", i+1, i+1, i))
+		buf.WriteString(fmt.Sprintf("\rOBX|1|NM|CODE-%d||%d|mg/dL|0-100||||F", i, (i%100)+1))
+	}
+	rawBytes := []byte(buf.String())
+
+	p, err := NewParser(DefaultParseOptions())
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := p.ParseBytes(rawBytes); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

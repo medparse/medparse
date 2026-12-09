@@ -189,25 +189,56 @@ err := msg.ValidateRequiredFields("PID-3-1", "PID-5-1") // validate field presen
 medparse.RegisterRequiredSegments("CUSTOM_C01", []string{"MSH", "PID", "Z01"})
 ```
 
-### Mapping (EHR differences)
+### Multi-Tenant Parser, Framer, Null Semantics & Group Extraction
+
+```go
+parser, err := medparse.NewParser(medparse.ParseOptions{
+	Charset:             medparse.CharsetUTF8WithLatin1Fallback,
+	MultiMSH:            medparse.MultiMSHRefuse,
+	Escapes:             medparse.EscapeStrict,
+	DefaultLocationName: "America/New_York",
+	MaxMessageBytes:     10 << 20,
+})
+
+// Single shared Framer guarantees sanitizer & parser agree on framing/delimiters
+framed, err := parser.Framer().Frame(rawBytes)
+msg, err := parser.ParseFramed(framed)
+
+// Explicit HL7 null "" vs empty vs absent
+val, err := msg.GetValue("PID-5.2") // val.IsExplicitNull(), val.State == StateExplicitNull, val.Text == ""
+
+// 7-level precision clock-pure timestamps (no midnight fabrication on date-only inputs)
+ts, err := msg.GetTimestamp("PID-7") // ts.HasTime() == false on "19850315"
+
+// Structured numeric comparator preservation (<, >, <=, >=, =)
+sn, err := msg.GetStructuredNumeric("OBX(0)-5")
+
+// Per-PID patient & order grouping (refuses ambiguous pre-PID clinical segments)
+groups, err := msg.PatientGroups()
+```
+
+### Mapping (EHR differences & Multi-Tenant Profiles)
 
 ```go
 import "github.com/medparse/medparse/mapping"
 
-// Fallback path support: try first, fallback to second if missing or empty
+// Compiled immutable profile with vendor preset inheritance, fallback paths, RE2 regex, & null policies
+prof, err := mapping.Compile(mapping.ProfileConfig{
+	ID:      "tenant-epic-a",
+	Extends: "epic",
+	Parse:   medparse.ParseOptions{DefaultLocationName: "America/New_York"},
+	Fields: map[string]mapping.FieldRule{
+		"mrn":         {Paths: []string{"PID-3[5=MR & 4=EPIC_FAC_A]-1", "PID-3[5=MR]-1"}},
+		"ordering_id": {Paths: []string{"OBR-16.1", "ORC-12.1"}, Regex: `^(\d{10})$`},
+	},
+})
+extracted, err := prof.ExtractAllFromGroup(groups[0].Group)
+
+// Simple FieldMap & Extractor remain supported:
 epic := mapping.FieldMap{
 	"last_name": "PID-5-1",
 	"mrn":       "PID-3(0)-1|PID-3-1",
 }
-val, _ := epic.Get(msg, "last_name")
-val := epic.GetOrDefault(msg, "middle_name", "N/A")
-
-// Extractor for complex logic and multi-item extraction
-ext := mapping.NewExtractor(epic).
-	WithFunc("primary_dx", mapping.SegmentWhere("DG1", 6, "A", 3, 1))
-
-allDx := mapping.SegmentWhereAll("DG1", 6, "A", 3, 1)
-dxCodes, _ := allDx(msg)
 ```
 
 ## Command-Line Tool (`medparse`)

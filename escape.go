@@ -96,7 +96,13 @@ func Unescape(value string, enc *EncodingChars) string {
 	return decodeEscapes(value, enc)
 }
 
-// decodeEscapes decodes HL7v2 escape sequences in a field value.
+// decodeEscapes decodes HL7v2 escape sequences using lenient policy.
+func decodeEscapes(value string, enc *EncodingChars) string {
+	out, _ := decodeEscapesWithPolicy(value, enc, EscapeLenient)
+	return out
+}
+
+// decodeEscapesWithPolicy decodes HL7v2 escape sequences in a leaf string.
 //
 // Standard HL7 escape sequences:
 //   - \F\ → field separator (|)
@@ -106,21 +112,20 @@ func Unescape(value string, enc *EncodingChars) string {
 //   - \E\ → escape character (\)
 //   - \X..\ → hex data
 //   - \.br\ → line break (→ \n)
-//   - \H\ / \N\ → highlight mode (preserved as is or stripped)
-func decodeEscapes(value string, enc *EncodingChars) string {
+//   - \H\ / \N\ → highlight start/end
+func decodeEscapesWithPolicy(value string, enc *EncodingChars, policy EscapePolicy) (string, error) {
 	esc := enc.EscapeChar
 
 	// Fast path: no escape character present.
 	if strings.IndexByte(value, esc) < 0 {
-		return value
+		return value, nil
 	}
 
 	result := make([]byte, 0, len(value))
 	i := 0
 
 	for i < len(value) {
-		if value[i] == esc && i+2 < len(value) {
-			// Look for the closing escape character.
+		if value[i] == esc {
 			closeIdx := -1
 			for j := i + 1; j < len(value); j++ {
 				if value[j] == esc {
@@ -129,53 +134,104 @@ func decodeEscapes(value string, enc *EncodingChars) string {
 				}
 			}
 
-			if closeIdx > i+1 {
-				seq := value[i+1 : closeIdx]
-				switch seq {
-				case "F":
-					result = append(result, enc.FieldSep)
-				case "S":
-					result = append(result, enc.ComponentSep)
-				case "T":
-					result = append(result, enc.SubComponentSep)
-				case "R":
-					result = append(result, enc.RepetitionSep)
-				case "E":
-					result = append(result, enc.EscapeChar)
-				case ".br":
-					result = append(result, '\n')
-				default:
-					if len(seq) > 1 && seq[0] == 'X' {
-						// Hex escape — decode hex bytes.
-						hexStr := seq[1:]
-						for j := 0; j+1 < len(hexStr); j += 2 {
-							b, err := strconv.ParseUint(hexStr[j:j+2], 16, 8)
-							if err == nil {
-								result = append(result, byte(b))
+			if closeIdx < 0 {
+				if policy == EscapeStrict {
+					return "", &ParseError{
+						Code:         ErrCodeInvalidEscape,
+						Msg:          "unterminated escape sequence",
+						SegmentIndex: -1,
+					}
+				}
+				result = append(result, value[i])
+				i++
+				continue
+			}
+
+			if closeIdx == i+1 {
+				if policy == EscapeStrict {
+					return "", &ParseError{
+						Code:         ErrCodeInvalidEscape,
+						Msg:          "empty escape sequence",
+						SegmentIndex: -1,
+					}
+				}
+				result = append(result, esc, esc)
+				i = closeIdx + 1
+				continue
+			}
+
+			seq := value[i+1 : closeIdx]
+			switch seq {
+			case "F":
+				result = append(result, enc.FieldSep)
+			case "S":
+				result = append(result, enc.ComponentSep)
+			case "T":
+				result = append(result, enc.SubComponentSep)
+			case "R":
+				result = append(result, enc.RepetitionSep)
+			case "E":
+				result = append(result, enc.EscapeChar)
+			case ".br":
+				result = append(result, '\n')
+			case "H", "N":
+				// Standard highlight sequences; preserve verbatim.
+				result = append(result, esc)
+				result = append(result, seq...)
+				result = append(result, esc)
+			default:
+				if len(seq) > 1 && seq[0] == 'X' {
+					hexStr := seq[1:]
+					decoded, ok := decodeHexBytes(hexStr)
+					if !ok {
+						if policy == EscapeStrict {
+							return "", &ParseError{
+								Code:         ErrCodeInvalidEscape,
+								Msg:          "invalid hexadecimal escape sequence",
+								SegmentIndex: -1,
 							}
 						}
-					} else {
-						// Unknown or highlight escape — preserve as-is.
+						// Lenient: preserve malformed sequence literally rather than silently dropping bytes.
 						result = append(result, esc)
 						result = append(result, seq...)
 						result = append(result, esc)
+					} else {
+						result = append(result, decoded...)
 					}
+				} else {
+					if policy == EscapeStrict {
+						return "", &ParseError{
+							Code:         ErrCodeInvalidEscape,
+							Msg:          "unknown escape sequence",
+							SegmentIndex: -1,
+						}
+					}
+					result = append(result, esc)
+					result = append(result, seq...)
+					result = append(result, esc)
 				}
-				i = closeIdx + 1
-			} else if closeIdx == i+1 {
-				// Empty escape sequence — preserve as-is.
-				result = append(result, esc, esc)
-				i = closeIdx + 1
-			} else {
-				// No closing escape char found — preserve literally.
-				result = append(result, value[i])
-				i++
 			}
+			i = closeIdx + 1
 		} else {
 			result = append(result, value[i])
 			i++
 		}
 	}
 
-	return string(result)
+	return string(result), nil
+}
+
+func decodeHexBytes(hexStr string) ([]byte, bool) {
+	if len(hexStr) == 0 || len(hexStr)%2 != 0 {
+		return nil, false
+	}
+	out := make([]byte, 0, len(hexStr)/2)
+	for j := 0; j < len(hexStr); j += 2 {
+		b, err := strconv.ParseUint(hexStr[j:j+2], 16, 8)
+		if err != nil {
+			return nil, false
+		}
+		out = append(out, byte(b))
+	}
+	return out, true
 }

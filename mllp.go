@@ -3,6 +3,7 @@ package medparse
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"io"
 )
 
@@ -16,6 +17,9 @@ const (
 	mllpStart byte = 0x0B // VT (vertical tab)
 	mllpEnd   byte = 0x1C // FS (file separator)
 	mllpCR    byte = 0x0D // CR (carriage return)
+
+	// DefaultMLLPMaxFrameBytes is the default maximum payload size (10 MiB) accepted by MLLPReader.
+	DefaultMLLPMaxFrameBytes = defaultMaxMessageBytes
 )
 
 // IsMLLPFramed checks if raw bytes are wrapped in MLLP framing.
@@ -104,38 +108,91 @@ func ScanMLLP(data []byte, atEOF bool) (advance int, token []byte, err error) {
 
 // MLLPReader reads MLLP-framed HL7v2 messages from an io.Reader (such as a net.Conn).
 type MLLPReader struct {
-	scanner *bufio.Scanner
+	br       *bufio.Reader
+	maxBytes int
 }
 
-// NewMLLPReader creates a new MLLPReader wrapping the provided io.Reader.
+// NewMLLPReader creates a new MLLPReader wrapping the provided io.Reader with
+// DefaultMLLPMaxFrameBytes (10 MiB) as the maximum frame payload size.
 func NewMLLPReader(r io.Reader) *MLLPReader {
-	scanner := bufio.NewScanner(r)
-	scanner.Split(ScanMLLP)
-	return &MLLPReader{scanner: scanner}
+	return NewMLLPReaderWithMaxBytes(r, DefaultMLLPMaxFrameBytes)
+}
+
+// NewMLLPReaderWithMaxBytes creates an MLLPReader bounded to maxBytes per frame.
+// A zero maxBytes selects DefaultMLLPMaxFrameBytes; a negative maxBytes disables the cap.
+func NewMLLPReaderWithMaxBytes(r io.Reader, maxBytes int) *MLLPReader {
+	if maxBytes == 0 {
+		maxBytes = DefaultMLLPMaxFrameBytes
+	}
+	br, ok := r.(*bufio.Reader)
+	if !ok {
+		br = bufio.NewReader(r)
+	}
+	return &MLLPReader{
+		br:       br,
+		maxBytes: maxBytes,
+	}
 }
 
 // ReadMessage reads the next MLLP-framed message from the stream.
-// Returns io.EOF when the stream is exhausted.
+// Returns io.EOF when the stream is exhausted cleanly between frames.
 func (r *MLLPReader) ReadMessage() ([]byte, error) {
-	if r.scanner.Scan() {
-		return r.scanner.Bytes(), nil
+	// Skip any inter-frame noise bytes until the MLLP start byte (0x0B).
+	for {
+		b, err := r.br.ReadByte()
+		if err != nil {
+			if err == io.EOF {
+				return nil, io.EOF
+			}
+			return nil, err
+		}
+		if b == mllpStart {
+			break
+		}
 	}
-	if err := r.scanner.Err(); err != nil {
-		return nil, err
+
+	var buf []byte
+	for {
+		b, err := r.br.ReadByte()
+		if err != nil {
+			if err == io.EOF {
+				return nil, &ParseError{
+					Code:         ErrCodeTruncatedMLLP,
+					Msg:          "truncated MLLP frame: missing closing FS byte",
+					SegmentIndex: -1,
+				}
+			}
+			return nil, err
+		}
+		if b == mllpEnd {
+			// Consume optional trailing CR without consuming the next frame's start byte.
+			if next, peekErr := r.br.Peek(1); peekErr == nil && len(next) == 1 && next[0] == mllpCR {
+				_, _ = r.br.ReadByte()
+			}
+			if buf == nil {
+				return []byte{}, nil
+			}
+			return buf, nil
+		}
+		if r.maxBytes > 0 && len(buf) >= r.maxBytes {
+			return nil, &ParseError{
+				Code:         ErrCodeLimitExceeded,
+				Msg:          fmt.Sprintf("MLLP frame exceeds max_message_bytes %d", r.maxBytes),
+				SegmentIndex: -1,
+			}
+		}
+		buf = append(buf, b)
 	}
-	return nil, io.EOF
 }
 
 // ReadString reads the next MLLP-framed message as a string.
 // Returns io.EOF when the stream is exhausted.
 func (r *MLLPReader) ReadString() (string, error) {
-	if r.scanner.Scan() {
-		return r.scanner.Text(), nil
-	}
-	if err := r.scanner.Err(); err != nil {
+	msg, err := r.ReadMessage()
+	if err != nil {
 		return "", err
 	}
-	return "", io.EOF
+	return string(msg), nil
 }
 
 // MLLPWriter writes MLLP-framed HL7v2 messages to an io.Writer (such as a net.Conn).

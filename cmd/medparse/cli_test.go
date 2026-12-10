@@ -220,6 +220,17 @@ func TestCLI_MLLP_SendAndListen(t *testing.T) {
 		t.Errorf("expected server stdout to contain received HL7, got:\n%s", srvStdout.String())
 	}
 
+	// Send >64 KiB HL7 message over MLLP
+	largeHL7 := sampleHL7 + "\rOBX|1|TX|NOTE||" + strings.Repeat("Z", 96*1024)
+	var bigStdout, bigStderr bytes.Buffer
+	err = runMLLPSend([]string{"-addr", addr, "-timeout", "2s", "-max-bytes", "262144"}, strings.NewReader(largeHL7), &bigStdout, &bigStderr)
+	if err != nil {
+		t.Fatalf("runMLLPSend >64 KiB failed: %v", err)
+	}
+	if !strings.Contains(bigStdout.String(), "MSA|AA|MSG001") {
+		t.Errorf("expected ACK for >64 KiB MLLP message, got:\n%s", bigStdout.String())
+	}
+
 	// Cancel context to shut down server
 	cancel()
 	select {

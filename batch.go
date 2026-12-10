@@ -2,6 +2,7 @@ package medparse
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"strings"
 )
@@ -25,32 +26,25 @@ func ParseBatch(raw string) ([]*Message, error) {
 // ParseBatchReader parses all HL7v2 messages from an io.Reader stream.
 // Supports large batches with low memory overhead.
 func ParseBatchReader(r io.Reader) ([]*Message, error) {
-	scanner := NewBatchScanner(r)
-	var results []*Message
-	for scanner.Scan() {
-		results = append(results, scanner.Message())
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, &ParseError{Msg: "error parsing message in batch: " + err.Error()}
-	}
-	return results, nil
+	return defaultParser.ParseBatchReader(r)
 }
 
 // BatchScanner scans messages sequentially from an io.Reader stream.
 // It handles FHS/BHS/BTS/FTS batch wrappers and splits on MSH boundaries.
 type BatchScanner struct {
-	scanner *bufio.Scanner
-	current strings.Builder
-	msg     *Message
-	err     error
-	done    bool
+	br       *bufio.Reader
+	parser   *Parser
+	maxBytes int
+	current  strings.Builder
+	msg      *Message
+	err      error
+	done     bool
 }
 
-// NewBatchScanner creates a new BatchScanner for the provided io.Reader.
+// NewBatchScanner creates a new BatchScanner for the provided io.Reader using
+// default ParseOptions (including the default 10 MiB per-message bound).
 func NewBatchScanner(r io.Reader) *BatchScanner {
-	scanner := bufio.NewScanner(r)
-	scanner.Split(scanHL7Lines)
-	return &BatchScanner{scanner: scanner}
+	return defaultParser.NewBatchScanner(r)
 }
 
 // Scan advances to the next message in the batch.
@@ -60,44 +54,88 @@ func (s *BatchScanner) Scan() bool {
 		return false
 	}
 
-	for s.scanner.Scan() {
-		line := s.scanner.Text()
+	for {
+		line, eof, err := readHL7Line(s.br, s.maxBytes)
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			s.err = err
+			return false
+		}
 		if isBlankString(line) {
+			if eof {
+				break
+			}
 			continue
 		}
 
 		switch {
 		case isBatchWrapperSegment(line):
 			// Skip batch and file headers/trailers.
+			if eof {
+				break
+			}
 			continue
 		case isMSHSegment(line):
 			if s.current.Len() > 0 {
-				msg, err := Parse(s.current.String())
-				if err != nil {
-					s.err = err
+				msg, parseErr := s.parser.ParseString(s.current.String())
+				if parseErr != nil {
+					s.err = parseErr
 					return false
 				}
 				s.msg = msg
 				s.current.Reset()
+				if s.maxBytes > 0 && len(line) > s.maxBytes {
+					s.err = &ParseError{
+						Code:         ErrCodeLimitExceeded,
+						Msg:          fmt.Sprintf("batch message exceeds max_message_bytes %d", s.maxBytes),
+						SegmentIndex: -1,
+					}
+					return false
+				}
 				s.current.WriteString(line)
+				if eof {
+					// Next Scan() will observe io.EOF and flush this single-line MSH message.
+					return true
+				}
 				return true
+			}
+			if s.maxBytes > 0 && len(line) > s.maxBytes {
+				s.err = &ParseError{
+					Code:         ErrCodeLimitExceeded,
+					Msg:          fmt.Sprintf("batch message exceeds max_message_bytes %d", s.maxBytes),
+					SegmentIndex: -1,
+				}
+				return false
 			}
 			s.current.WriteString(line)
 		default:
+			added := len(line)
+			if s.current.Len() > 0 {
+				added++
+			}
+			if s.maxBytes > 0 && s.current.Len()+added > s.maxBytes {
+				s.err = &ParseError{
+					Code:         ErrCodeLimitExceeded,
+					Msg:          fmt.Sprintf("batch message exceeds max_message_bytes %d", s.maxBytes),
+					SegmentIndex: -1,
+				}
+				return false
+			}
 			if s.current.Len() > 0 {
 				s.current.WriteByte('\r')
 			}
 			s.current.WriteString(line)
 		}
-	}
 
-	if err := s.scanner.Err(); err != nil {
-		s.err = err
-		return false
+		if eof {
+			break
+		}
 	}
 
 	if s.current.Len() > 0 {
-		msg, err := Parse(s.current.String())
+		msg, err := s.parser.ParseString(s.current.String())
 		s.current.Reset()
 		s.done = true
 		if err != nil {
@@ -122,27 +160,35 @@ func (s *BatchScanner) Err() error {
 	return s.err
 }
 
-// scanHL7Lines is a bufio.SplitFunc that splits lines on \r, \n, or \r\n.
-func scanHL7Lines(data []byte, atEOF bool) (advance int, token []byte, err error) {
-	if atEOF && len(data) == 0 {
-		return 0, nil, nil
-	}
-
-	for i := 0; i < len(data); i++ {
-		if data[i] == '\r' {
-			if i+1 < len(data) && data[i+1] == '\n' {
-				return i + 2, data[:i], nil
+func readHL7Line(br *bufio.Reader, maxLineBytes int) (string, bool, error) {
+	var buf []byte
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			if err == io.EOF {
+				if len(buf) == 0 {
+					return "", true, io.EOF
+				}
+				return string(buf), true, nil
 			}
-			return i + 1, data[:i], nil
+			return "", false, err
 		}
-		if data[i] == '\n' {
-			return i + 1, data[:i], nil
+		if b == '\r' {
+			if next, peekErr := br.Peek(1); peekErr == nil && len(next) == 1 && next[0] == '\n' {
+				_, _ = br.ReadByte()
+			}
+			return string(buf), false, nil
 		}
+		if b == '\n' {
+			return string(buf), false, nil
+		}
+		if maxLineBytes > 0 && len(buf) >= maxLineBytes {
+			return "", false, &ParseError{
+				Code:         ErrCodeLimitExceeded,
+				Msg:          fmt.Sprintf("batch line exceeds max_message_bytes %d", maxLineBytes),
+				SegmentIndex: -1,
+			}
+		}
+		buf = append(buf, b)
 	}
-
-	if atEOF {
-		return len(data), data, nil
-	}
-
-	return 0, nil, nil
 }

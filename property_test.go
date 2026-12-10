@@ -193,15 +193,24 @@ func FuzzTerser(f *testing.F) {
 	f.Add("", "")
 	f.Add("-1--2", "")
 	f.Add("PID(999999999999999999999)-1", "A")
+	f.Add("PID(-1)-1", "A")
+	f.Add("PID-3(-1)-1", "A")
+	f.Add("PID-999999999", "A")
+	f.Add("PID-3(999999999)-1", "A")
+	f.Add("PID-5-999999999", "A")
+	f.Add("PID-5-1-999999999", "A")
+	f.Add("PID-3[5=MR]-1", "A")
 
 	f.Fuzz(func(t *testing.T, path, val string) {
 		msg, err := Parse(sampleADT)
 		if err != nil {
 			return
 		}
-		// Must not panic
+		// Must not panic or OOM
 		_, _ = msg.Get(path)
+		_, _ = msg.GetValue(path)
 		_ = msg.Set(path, val)
 		_, _ = msg.GetAll(path)
+		_, _ = msg.GetAllValues(path)
 	})
 }

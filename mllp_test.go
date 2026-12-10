@@ -3,6 +3,7 @@ package medparse
 import (
 	"bytes"
 	"io"
+	"strings"
 	"testing"
 )
 
@@ -121,5 +122,75 @@ func TestMLLPStreamingReaderAndWriter(t *testing.T) {
 	_, err = reader.ReadString()
 	if err != io.EOF {
 		t.Errorf("expected EOF, got %v", err)
+	}
+}
+
+func TestMLLPReader_LargePayloadsAndBounds(t *testing.T) {
+	// Payload > 64 KiB (128 KiB and 256 KiB) must succeed without bufio.Scanner token limit errors.
+	large1 := "MSH|^~\\&|APP1||||20230101||ORU^R01|1|P|2.5\rOBX|1|TX|NOTE||" + strings.Repeat("A", 128*1024)
+	large2 := "MSH|^~\\&|APP2||||20230101||ORU^R01|2|P|2.5\rOBX|1|TX|NOTE||" + strings.Repeat("B", 256*1024)
+
+	var wire bytes.Buffer
+	// Leading inter-frame noise + frame without trailing CR + frame with trailing CR
+	wire.WriteString("\r\nNOISE")
+	wire.WriteByte(mllpStart)
+	wire.WriteString(large1)
+	wire.WriteByte(mllpEnd) // omit CR intentionally
+	wire.Write(WrapMLLP([]byte(large2)))
+
+	reader := NewMLLPReader(&wire)
+	got1, err := reader.ReadString()
+	if err != nil || got1 != large1 {
+		t.Fatalf("large1 mismatch: len=%d err=%v", len(got1), err)
+	}
+	got2, err := reader.ReadString()
+	if err != nil || got2 != large2 {
+		t.Fatalf("large2 mismatch: len=%d err=%v", len(got2), err)
+	}
+	if _, err := reader.ReadMessage(); err != io.EOF {
+		t.Fatalf("expected io.EOF after frames, got %v", err)
+	}
+
+	// Enforce MaxMessageBytes via Parser.NewMLLPReader without leaking PHI.
+	phi := "SECRET_PATIENT_MRN_987654"
+	p, err := NewParser(ParseOptions{MaxMessageBytes: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversized := WrapMLLP([]byte("MSH|^~\\&|S|F|R|F|20230101||ORU^R01|1|P|2.5\rPID|1||" + phi + "\rOBX|1|TX|N||" + strings.Repeat("X", 2048)))
+	_, err = p.NewMLLPReader(bytes.NewReader(oversized)).ReadMessage()
+	if !HasErrorCode(err, ErrCodeLimitExceeded) {
+		t.Fatalf("expected ErrCodeLimitExceeded, got %v", err)
+	}
+	if strings.Contains(err.Error(), phi) {
+		t.Fatalf("MLLP limit error leaked PHI: %q", err.Error())
+	}
+
+	// Truncated MLLP frame returns ErrCodeTruncatedMLLP.
+	trunc := []byte{mllpStart}
+	trunc = append(trunc, []byte("MSH|^~\\&|S|F|R|F|20230101||ADT^A01|1|P|2.5")...)
+	_, err = NewMLLPReader(bytes.NewReader(trunc)).ReadMessage()
+	if !HasErrorCode(err, ErrCodeTruncatedMLLP) {
+		t.Fatalf("expected ErrCodeTruncatedMLLP, got %v", err)
+	}
+}
+
+func TestScanMLLP_DirectSplitFunc(t *testing.T) {
+	wire := append([]byte("NOISE"), WrapMLLP([]byte("MSH|^~\\&|1"))...)
+	wire = append(wire, WrapMLLP([]byte("MSH|^~\\&|2"))...)
+
+	adv, tok, err := ScanMLLP(wire, false)
+	if err != nil || adv != 5 || tok != nil {
+		t.Fatalf("noise advance = (%d, %q, %v)", adv, tok, err)
+	}
+	wire = wire[adv:]
+	adv, tok, err = ScanMLLP(wire, false)
+	if err != nil || string(tok) != "MSH|^~\\&|1" {
+		t.Fatalf("frame 1 = (%d, %q, %v)", adv, tok, err)
+	}
+	wire = wire[adv:]
+	adv, tok, err = ScanMLLP(wire, true)
+	if err != nil || string(tok) != "MSH|^~\\&|2" || adv != len(wire) {
+		t.Fatalf("frame 2 = (%d, %q, %v)", adv, tok, err)
 	}
 }

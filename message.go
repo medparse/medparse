@@ -9,6 +9,7 @@ package medparse
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -266,6 +267,15 @@ func (s *Segment) AddField(val string) {
 func (s *Segment) SetField(index int, val string) error {
 	if index < 1 {
 		return &IndexError{Type: "field", Index: index, Max: len(s.Fields)}
+	}
+	if index > maxSetFieldIndex && index > len(s.Fields) {
+		return &ParseError{
+			Code:         ErrCodeLimitExceeded,
+			Msg:          fmt.Sprintf("field index %d exceeds maximum %d", index, maxSetFieldIndex),
+			Segment:      s.Name,
+			SegmentIndex: -1,
+			Field:        index,
+		}
 	}
 	for len(s.Fields) < index {
 		s.Fields = append(s.Fields, emptyField())

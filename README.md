@@ -254,13 +254,20 @@ go install github.com/medparse/medparse/cmd/medparse@latest
 ```bash
 # Extract fields via Terser path syntax (reads from file or stdin)
 cat msg.hl7 | medparse get PID-5.1
+cat msg.hl7 | medparse get -state PID-5.2
+cat msg.hl7 | medparse get "PID-3[5=MR]-1"
 medparse get -all OBX-5 lab_results.hl7
+
+# Extract mapped fields using vendor presets or custom JSON profiles
+cat msg.hl7 | medparse extract --preset epic
+medparse extract --profile tenant.json --groups --format json msg.hl7
+cat msg.hl7 | medparse extract --preset cerner --format tsv
 
 # Mutate messages in pipelines
 cat msg.hl7 | medparse set PID-5.1 "SMITH" | medparse get PID-5.1
 
-# Validate required segments & fields
-cat msg.hl7 | medparse validate
+# Validate required segments & fields (with optional strict UTF-8 / escape checks)
+cat msg.hl7 | medparse validate --strict-utf8 --strict-escapes
 medparse validate --type ADT_A01 msg.hl7
 medparse validate --fields "PID-3,PID-5.1" msg.hl7
 

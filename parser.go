@@ -1,6 +1,7 @@
 package medparse
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 )
@@ -173,4 +174,56 @@ func (p *Parser) Validate(msg *Message) error {
 // ParseTimestamp parses an HL7v2 timestamp using this Parser's configured DefaultLocation.
 func (p *Parser) ParseTimestamp(raw string) (Timestamp, error) {
 	return ParseHL7Timestamp(raw, p.opts.DefaultLocation)
+}
+
+// NewMLLPReader creates an MLLPReader bounded by p.Options().MaxMessageBytes.
+func (p *Parser) NewMLLPReader(r io.Reader) *MLLPReader {
+	return NewMLLPReaderWithMaxBytes(r, p.opts.MaxMessageBytes)
+}
+
+// NewBatchScanner creates a BatchScanner bound to this Parser's ParseOptions and MaxMessageBytes.
+func (p *Parser) NewBatchScanner(r io.Reader) *BatchScanner {
+	br, ok := r.(*bufio.Reader)
+	if !ok {
+		br = bufio.NewReader(r)
+	}
+	return &BatchScanner{
+		br:       br,
+		parser:   p,
+		maxBytes: p.opts.MaxMessageBytes,
+	}
+}
+
+// ParseBatchReader parses all HL7v2 messages from r using this Parser's ParseOptions.
+func (p *Parser) ParseBatchReader(r io.Reader) ([]*Message, error) {
+	scanner := p.NewBatchScanner(r)
+	var results []*Message
+	for scanner.Scan() {
+		results = append(results, scanner.Message())
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, &ParseError{
+			Code:         extractParseErrorCode(err),
+			Msg:          "error parsing message in batch: " + err.Error(),
+			SegmentIndex: -1,
+		}
+	}
+	return results, nil
+}
+
+func extractParseErrorCode(err error) ErrorCode {
+	for _, code := range []ErrorCode{
+		ErrCodeLimitExceeded,
+		ErrCodeInvalidUTF8,
+		ErrCodeInvalidEscape,
+		ErrCodeNoMSH,
+		ErrCodeInvalidEncoding,
+		ErrCodeMultipleMSH,
+		ErrCodeEmpty,
+	} {
+		if HasErrorCode(err, code) {
+			return code
+		}
+	}
+	return ""
 }

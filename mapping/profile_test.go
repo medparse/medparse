@@ -234,3 +234,134 @@ func TestProfile_GroupScopedAndValidationErrors(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestProfile_RuleOptionsRequiredDefaultTrimAndHash(t *testing.T) {
+	cfg := ProfileConfig{
+		ID: "rule-options-test",
+		Parse: medparse.ParseOptions{
+			RequiredSegments: map[string][]string{
+				"ADT_A01": {"MSH", "PID"},
+			},
+		},
+		Fields: map[string]FieldRule{
+			"trimmed_or_default": {
+				Paths:     []string{"PID-5-1", "PID-5-2"},
+				TrimSpace: true,
+				Default:   "UNKNOWN",
+			},
+			"req_field": {
+				Paths:    []string{"PID-19"},
+				Required: true,
+			},
+			"preserve_over_default": {
+				Paths:      []string{"PID-7"},
+				NullPolicy: NullPreserve,
+				Default:    "19000101",
+			},
+			"treat_null_uses_default": {
+				Paths:      []string{"PID-7"},
+				NullPolicy: NullTreatAsEmpty,
+				Default:    "19000101",
+			},
+			"zero_capture_regex": {
+				Paths: []string{"PID-18"},
+				Regex: `ACC-[0-9]+`,
+			},
+			"regex_fallthrough": {
+				Paths: []string{"PID-3(0)-1", "PID-3(1)-1"},
+				Regex: `^MRN-(\d+)$`,
+			},
+		},
+	}
+
+	prof, err := Compile(cfg)
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	if prof.ID() != "rule-options-test" || prof.Parser() == nil || prof.Framer() == nil {
+		t.Fatalf("Profile metadata/accessors invalid")
+	}
+
+	// Recompiling with different RequiredSegments must change Hash().
+	cfg2 := cfg
+	cfg2.Parse.RequiredSegments = map[string][]string{"ADT_A01": {"MSH", "PID", "EVN"}}
+	prof2, err := Compile(cfg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prof.Hash() == prof2.Hash() {
+		t.Fatalf("expected Hash() to differ when RequiredSegments changes")
+	}
+
+	// Whitespace-only PID-5-1 falls back to PID-5-2 with TrimSpace; missing PID-19 triggers ValidationError.
+	raw := "MSH|^~\\&|S|F|R|F|20230101||ADT^A01|1|P|2.5\r" +
+		"PID|1||ALT-111~MRN-999||   ^  JANE  ||\"\"|||||||||||ACC-4242"
+
+	msg, err := prof.ParseBytes([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseBytes failed: %v", err)
+	}
+
+	vTrim, err := prof.Extract(msg, "trimmed_or_default")
+	if err != nil || vTrim.Text != "JANE" || vTrim.MatchedPath != "PID-5-2" {
+		t.Fatalf("trimmed_or_default = %+v err=%v", vTrim, err)
+	}
+
+	if _, err := prof.Extract(msg, "req_field"); err == nil {
+		t.Fatalf("expected required field error when PID-19 absent")
+	}
+
+	vPres, err := prof.Extract(msg, "preserve_over_default")
+	if err != nil || !vPres.IsExplicitNull() {
+		t.Fatalf("preserve_over_default expected StateExplicitNull, got %+v err=%v", vPres, err)
+	}
+
+	vTreat, err := prof.Extract(msg, "treat_null_uses_default")
+	if err != nil || vTreat.Text != "19000101" || !vTreat.IsPresent() {
+		t.Fatalf("treat_null_uses_default expected default 19000101, got %+v err=%v", vTreat, err)
+	}
+
+	vZeroCap, err := prof.Extract(msg, "zero_capture_regex")
+	if err != nil || vZeroCap.Text != "ACC-4242" {
+		t.Fatalf("zero_capture_regex = %+v err=%v", vZeroCap, err)
+	}
+
+	vFall, err := prof.Extract(msg, "regex_fallthrough")
+	if err != nil || vFall.Text != "999" || vFall.MatchedPath != "PID-3(1)-1" {
+		t.Fatalf("regex_fallthrough = %+v err=%v", vFall, err)
+	}
+
+	// Unknown field key returns ErrCodeConfig.
+	if _, err := prof.Extract(msg, "nonexistent"); !medparse.HasErrorCode(err, medparse.ErrCodeConfig) {
+		t.Fatalf("expected ErrCodeConfig for unknown field, got %v", err)
+	}
+
+	// Group-scoped ExtractFromGroup for single field.
+	groups, err := msg.PatientGroups()
+	if err != nil || len(groups) != 1 {
+		t.Fatalf("PatientGroups failed: %v", err)
+	}
+	vGroup, err := prof.ExtractFromGroup(groups[0].Group, "zero_capture_regex")
+	if err != nil || vGroup.Text != "ACC-4242" {
+		t.Fatalf("ExtractFromGroup = %+v err=%v", vGroup, err)
+	}
+
+	// Default-only rule without Paths is valid and returns Default.
+	defProf, err := Compile(ProfileConfig{
+		ID: "default-only",
+		Fields: map[string]FieldRule{
+			"source": {Default: "EPIC"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("default-only Compile failed: %v", err)
+	}
+	if vDef, err := defProf.Extract(msg, "source"); err != nil || vDef.Text != "EPIC" {
+		t.Fatalf("default-only Extract = %+v err=%v", vDef, err)
+	}
+
+	// Empty rule with neither Paths nor Default fails with ErrCodeConfig.
+	if _, err := Compile(ProfileConfig{Fields: map[string]FieldRule{"empty": {}}}); !medparse.HasErrorCode(err, medparse.ErrCodeConfig) {
+		t.Fatalf("expected ErrCodeConfig for empty rule")
+	}
+}

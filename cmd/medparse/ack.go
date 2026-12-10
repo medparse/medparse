@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-
-	"github.com/medparse/medparse"
 )
 
 func runACK(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -15,14 +13,19 @@ func runACK(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 
 	code := fs.String("code", "AA", "Acknowledgment code: AA (Accept), AE (Error), AR (Reject)")
 	text := fs.String("text", "", "Optional acknowledgment text message for MSA-3")
+	pf := registerParseFlags(fs)
 
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, `Usage:
   medparse ack [options] [file]
 
 Options:
-  -code string  Acknowledgment code: AA, AE, AR (default "AA")
-  -text string  Optional text message for MSA-3
+  -code string       Acknowledgment code: AA, AE, AR (default "AA")
+  -text string       Optional text message for MSA-3
+  -strict-utf8       Reject inputs containing invalid UTF-8 bytes
+  -strict-escapes    Reject malformed or unrecognized HL7 escape sequences
+  -tz string         Default IANA timezone for timestamps without offsets
+  -max-bytes int     Maximum message size in bytes (0 uses default 10 MiB)
 
 Arguments:
   [file]        Path to HL7 file (reads from stdin if omitted or '-')
@@ -45,6 +48,11 @@ Examples:
 		return fmt.Errorf("invalid acknowledgment code %q: must be AA, AE, or AR", *code)
 	}
 
+	parser, err := pf.parser()
+	if err != nil {
+		return fmt.Errorf("invalid parser options: %w", err)
+	}
+
 	parsedArgs := fs.Args()
 	var filename string
 	if len(parsedArgs) >= 1 {
@@ -56,7 +64,7 @@ Examples:
 		return fmt.Errorf("failed to read input: %w", err)
 	}
 
-	msg, err := medparse.Parse(string(data))
+	msg, err := parser.ParseBytes(data)
 	if err != nil {
 		return fmt.Errorf("failed to parse HL7 message: %w", err)
 	}

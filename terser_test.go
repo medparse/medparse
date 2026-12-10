@@ -1,6 +1,9 @@
 package medparse
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestTerserBasicField(t *testing.T) {
 	msg, err := Parse(sampleADT)
@@ -216,5 +219,37 @@ func TestTerserGetAll(t *testing.T) {
 	}
 	if len(ids) != 2 || ids[0] != "MRN123" || ids[1] != "DEA456" {
 		t.Errorf("expected [MRN123, DEA456], got %v", ids)
+	}
+}
+
+func TestTerserNegativeAndMalformedRepetitions(t *testing.T) {
+	raw := "MSH|^~\\&|S|F|R|F|20230101||ADT^A01|1|P|2.5\rPID|1||MRN123^^^MR~DEA456^^^DEA||DOE^JOHN"
+	msg, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if _, err := msg.Get("PID(-1)-1"); !errors.Is(err, ErrIndex) {
+		t.Errorf("Get(PID(-1)-1) expected ErrIndex, got %v", err)
+	}
+	if _, err := msg.GetAll("PID(-1)-1"); !errors.Is(err, ErrIndex) {
+		t.Errorf("GetAll(PID(-1)-1) expected ErrIndex, got %v", err)
+	}
+
+	if _, err := msg.Get("PID-3(-1)-1"); !HasErrorCode(err, ErrCodeInvalidPath) {
+		t.Errorf("Get(PID-3(-1)-1) expected ErrCodeInvalidPath, got %v", err)
+	}
+	if _, err := msg.GetAll("PID-3(-1)-1"); !HasErrorCode(err, ErrCodeInvalidPath) {
+		t.Errorf("GetAll(PID-3(-1)-1) expected ErrCodeInvalidPath, got %v", err)
+	}
+
+	if _, err := msg.Get("PID(0)foo-1"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Get(PID(0)foo-1) expected ErrNotFound, got %v", err)
+	}
+	if _, err := msg.GetAll("PID(0)foo-1"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("GetAll(PID(0)foo-1) expected ErrNotFound, got %v", err)
+	}
+	if _, err := msg.Get("PID-3(0)foo-1"); !HasErrorCode(err, ErrCodeInvalidPath) {
+		t.Errorf("Get(PID-3(0)foo-1) expected ErrCodeInvalidPath, got %v", err)
 	}
 }

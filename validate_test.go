@@ -2,6 +2,7 @@ package medparse
 
 import (
 	"errors"
+	"sync"
 	"testing"
 )
 
@@ -119,4 +120,90 @@ func TestValidateRequiredFields(t *testing.T) {
 	if err == nil {
 		t.Error("expected error for empty field PID-19")
 	}
+}
+
+func TestParserValidate_TenantRequiredSegments(t *testing.T) {
+	pTenant, err := NewParser(ParseOptions{
+		RequiredSegments: map[string][]string{
+			"ADT_A01": {"MSH", "PID", "ZPD"},
+			"ACK":     {"MSH", "MSA"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewParser failed: %v", err)
+	}
+
+	// Exact ADT_A01 rule fails when ZPD is missing (even though global ADT_A01 requires EVN/PV1, not ZPD).
+	msgMissingZPD, err := pTenant.ParseString("MSH|^~\\&|S|F|R|F|20230101||ADT^A01|1|P|2.5\rEVN|A01\rPID|1||MRN\rPV1|1")
+	if err != nil {
+		t.Fatalf("ParseString failed: %v", err)
+	}
+	verr := pTenant.Validate(msgMissingZPD)
+	var ve *ValidationError
+	if !errors.As(verr, &ve) || ve.MessageType != "ADT_A01" || len(ve.Missing) != 1 || ve.Missing[0] != "ZPD" {
+		t.Fatalf("expected missing ZPD for ADT_A01, got %v", verr)
+	}
+
+	// Adding ZPD satisfies the tenant rule even without EVN/PV1.
+	msgValidTenant, err := pTenant.ParseString("MSH|^~\\&|S|F|R|F|20230101||ADT^A01|1|P|2.5\rPID|1||MRN\rZPD|1|CUSTOM")
+	if err != nil {
+		t.Fatalf("ParseString failed: %v", err)
+	}
+	if err := pTenant.Validate(msgValidTenant); err != nil {
+		t.Fatalf("expected valid tenant ADT_A01, got %v", err)
+	}
+
+	// Generic event-type fallback ("ACK") matches ACK^A01.
+	msgACK, err := pTenant.ParseString("MSH|^~\\&|S|F|R|F|20230101||ACK^A01|1|P|2.5")
+	if err != nil {
+		t.Fatalf("ParseString failed: %v", err)
+	}
+	verr = pTenant.Validate(msgACK)
+	if !errors.As(verr, &ve) || ve.MessageType != "ACK" || len(ve.Missing) != 1 || ve.Missing[0] != "MSA" {
+		t.Fatalf("expected ACK fallback missing MSA, got %v", verr)
+	}
+
+	// Message type not in tenant RequiredSegments passes (returns nil).
+	msgORU, err := pTenant.ParseString("MSH|^~\\&|S|F|R|F|20230101||ORU^R01|1|P|2.5\rPID|1||MRN")
+	if err != nil {
+		t.Fatalf("ParseString failed: %v", err)
+	}
+	if err := pTenant.Validate(msgORU); err != nil {
+		t.Fatalf("expected nil for unconfigured message type in tenant rules, got %v", err)
+	}
+
+	// Parser with empty RequiredSegments falls back to global Message.Validate().
+	pDefault, err := NewParser(DefaultParseOptions())
+	if err != nil {
+		t.Fatalf("NewParser default failed: %v", err)
+	}
+	if err := pDefault.Validate(msgMissingZPD); err != nil {
+		t.Fatalf("expected global Message.Validate() pass, got %v", err)
+	}
+	if err := pDefault.Validate(msgValidTenant); err == nil {
+		t.Fatalf("expected global Message.Validate() failure for missing EVN/PV1")
+	}
+
+	// Concurrent Parser.Validate under -race across distinct tenant rules.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				if idx%2 == 0 {
+					if err := pTenant.Validate(msgValidTenant); err != nil {
+						t.Errorf("concurrent tenant Validate failed: %v", err)
+						return
+					}
+				} else {
+					if err := pDefault.Validate(msgMissingZPD); err != nil {
+						t.Errorf("concurrent default Validate failed: %v", err)
+						return
+					}
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }

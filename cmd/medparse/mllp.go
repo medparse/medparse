@@ -58,6 +58,7 @@ func runMLLPSend(args []string, stdin io.Reader, stdout, stderr io.Writer) error
 
 	addr := fs.String("addr", "", "Remote TCP address (e.g. 'localhost:2575' or '10.0.1.5:2575')")
 	timeout := fs.Duration("timeout", 5*time.Second, "Network dial and read timeout")
+	maxBytes := fs.Int("max-bytes", 0, "Maximum MLLP frame size in bytes (0 uses default 10 MiB)")
 
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, `Usage:
@@ -66,6 +67,7 @@ func runMLLPSend(args []string, stdin io.Reader, stdout, stderr io.Writer) error
 Options:
   -addr string        Target MLLP server address (required)
   -timeout duration   Timeout for connect and read (default: 5s)
+  -max-bytes int      Maximum MLLP frame size in bytes (0 uses default 10 MiB)
 
 Arguments:
   [file]              Path to HL7 message file (reads from stdin if omitted or '-')
@@ -115,7 +117,7 @@ Examples:
 		return fmt.Errorf("failed to send MLLP message: %w", err)
 	}
 
-	reader := medparse.NewMLLPReader(conn)
+	reader := medparse.NewMLLPReaderWithMaxBytes(conn, *maxBytes)
 	resp, err := reader.ReadString()
 	if err != nil {
 		return fmt.Errorf("failed to read MLLP response: %w", err)
@@ -133,16 +135,18 @@ func runMLLPListen(ctx context.Context, args []string, stdout, stderr io.Writer)
 	port := fs.Int("port", 2575, "TCP port to listen on")
 	ack := fs.Bool("ack", true, "Automatically send standard ACK response to incoming messages")
 	ackCode := fs.String("code", "AA", "Acknowledgment code for ACK responses (AA, AE, AR)")
+	maxBytes := fs.Int("max-bytes", 0, "Maximum MLLP frame size in bytes (0 uses default 10 MiB)")
 
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, `Usage:
   medparse mllp listen [options]
 
 Options:
-  -addr string   Bind IP address (default "0.0.0.0")
-  -port int      TCP port to listen on (default 2575)
-  -ack           Automatically reply with standard ACK (default true)
-  -code string   ACK code to return: AA, AE, AR (default "AA")
+  -addr string      Bind IP address (default "0.0.0.0")
+  -port int         TCP port to listen on (default 2575)
+  -ack              Automatically reply with standard ACK (default true)
+  -code string      ACK code to return: AA, AE, AR (default "AA")
+  -max-bytes int    Maximum MLLP frame size in bytes (0 uses default 10 MiB)
 
 Examples:
   medparse mllp listen --port 2575
@@ -181,15 +185,24 @@ Examples:
 			}
 		}
 
-		go handleMLLPConn(conn, *ack, *ackCode, stdout, stderr)
+		go handleMLLPConn(conn, *ack, *ackCode, *maxBytes, stdout, stderr)
 	}
 }
 
-func handleMLLPConn(conn net.Conn, sendACK bool, ackCode string, stdout, stderr io.Writer) {
+func handleMLLPConn(conn net.Conn, sendACK bool, ackCode string, maxBytes int, stdout, stderr io.Writer) {
 	defer conn.Close()
 
-	reader := medparse.NewMLLPReader(conn)
+	reader := medparse.NewMLLPReaderWithMaxBytes(conn, maxBytes)
 	writer := medparse.NewMLLPWriter(conn)
+	opts := medparse.DefaultParseOptions()
+	if maxBytes != 0 {
+		opts.MaxMessageBytes = maxBytes
+	}
+	parser, err := medparse.NewParser(opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "invalid MLLP parser config: %v\n", err)
+		return
+	}
 
 	for {
 		msgBytes, err := reader.ReadMessage()
@@ -204,7 +217,7 @@ func handleMLLPConn(conn net.Conn, sendACK bool, ackCode string, stdout, stderr 
 		fmt.Fprintf(stdout, "%s\n", string(msgBytes))
 
 		if sendACK {
-			msg, parseErr := medparse.Parse(string(msgBytes))
+			msg, parseErr := parser.ParseBytes(msgBytes)
 			var ackStr string
 			if parseErr == nil {
 				ackMsg, ackErr := msg.BuildACK(ackCode, "Message received")

@@ -7,7 +7,7 @@ import (
 	"os"
 )
 
-const version = "0.4.0"
+var version = "0.5.1"
 
 func printUsage() {
 	fmt.Fprintf(os.Stderr, `medparse - High-performance HL7v2 CLI toolkit
@@ -16,8 +16,9 @@ Usage:
   medparse <command> [arguments]
 
 Commands:
-  get       Extract field values using Terser path syntax (e.g. PID-5.1 or PID-3(0)-1)
+  get       Extract field values using Terser path syntax (e.g. PID-5.1 or PID-3[5=MR]-1)
   set       Mutate a field value and output the updated HL7 message
+  extract   Extract mapped fields using built-in vendor presets or JSON profiles
   validate  Validate required segments and fields in an HL7 message
   ack       Generate an acknowledgment (ACK) for an HL7 message
   mllp      Send or listen for MLLP-framed HL7 messages over TCP
@@ -50,6 +51,8 @@ func main() {
 		err = runGet(args, os.Stdin, os.Stdout, os.Stderr)
 	case "set":
 		err = runSet(args, os.Stdin, os.Stdout, os.Stderr)
+	case "extract":
+		err = runExtract(args, os.Stdin, os.Stdout, os.Stderr)
 	case "validate":
 		err = runValidate(args, os.Stdin, os.Stdout, os.Stderr)
 	case "ack":
@@ -66,6 +69,8 @@ func main() {
 				runGet([]string{"-h"}, os.Stdin, os.Stdout, os.Stderr)
 			case "set":
 				runSet([]string{"-h"}, os.Stdin, os.Stdout, os.Stderr)
+			case "extract":
+				runExtract([]string{"-h"}, os.Stdin, os.Stdout, os.Stderr)
 			case "validate":
 				runValidate([]string{"-h"}, os.Stdin, os.Stdout, os.Stderr)
 			case "ack":

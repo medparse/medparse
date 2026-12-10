@@ -4,17 +4,23 @@ import (
 	"flag"
 	"fmt"
 	"io"
-
-	"github.com/medparse/medparse"
 )
 
 func runSet(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("set", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
+	pf := registerParseFlags(fs)
+
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, `Usage:
-  medparse set <path> <value> [file]
+  medparse set [options] <path> <value> [file]
+
+Options:
+  -strict-utf8       Reject inputs containing invalid UTF-8 bytes
+  -strict-escapes    Reject malformed or unrecognized HL7 escape sequences
+  -tz string         Default IANA timezone for timestamps without offsets
+  -max-bytes int     Maximum message size in bytes (0 uses default 10 MiB)
 
 Arguments:
   <path>   HL7 path (e.g. PID-5.1, PID-3(0)-1)
@@ -44,12 +50,17 @@ Examples:
 		filename = parsedArgs[2]
 	}
 
+	parser, err := pf.parser()
+	if err != nil {
+		return fmt.Errorf("invalid parser options: %w", err)
+	}
+
 	data, err := readInput(filename, stdin)
 	if err != nil {
 		return fmt.Errorf("failed to read input: %w", err)
 	}
 
-	msg, err := medparse.Parse(string(data))
+	msg, err := parser.ParseBytes(data)
 	if err != nil {
 		return fmt.Errorf("failed to parse HL7 message: %w", err)
 	}

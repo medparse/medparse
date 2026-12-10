@@ -57,7 +57,7 @@ func (m *Message) Get(path string) (string, error) {
 		return "", &KeyError{Name: segName}
 	}
 
-	if segRep >= len(matching) {
+	if segRep < 0 || segRep >= len(matching) {
 		return "", &IndexError{
 			Type:  "segment repetition",
 			Index: segRep,
@@ -230,7 +230,7 @@ func (m *Message) GetAll(path string) ([]string, error) {
 
 	// If a specific segment repetition was requested e.g. "OBX(0)", narrow to that one.
 	if strings.Contains(parts[0], "(") {
-		if segRep >= len(matching) {
+		if segRep < 0 || segRep >= len(matching) {
 			return nil, &IndexError{Type: "segment repetition", Index: segRep, Max: len(matching)}
 		}
 		matching = matching[segRep : segRep+1]
@@ -310,16 +310,26 @@ func (m *Message) GetAll(path string) ([]string, error) {
 	return results, nil
 }
 
-// splitTerserPath splits a path on '-' or '.' delimiters.
+// splitTerserPath splits a path on '-' or '.' delimiters outside parentheses.
 func splitTerserPath(path string) []string {
 	var parts []string
 	start := 0
+	parenDepth := 0
 	for i := 0; i < len(path); i++ {
-		if path[i] == '-' || path[i] == '.' {
-			if i > start {
-				parts = append(parts, path[start:i])
+		switch path[i] {
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
 			}
-			start = i + 1
+		case '-', '.':
+			if parenDepth == 0 {
+				if i > start {
+					parts = append(parts, path[start:i])
+				}
+				start = i + 1
+			}
 		}
 	}
 	if start < len(path) {
@@ -333,7 +343,7 @@ func parseSegmentRef(s string) (string, int) {
 	parenStart := strings.IndexByte(s, '(')
 	parenEnd := strings.IndexByte(s, ')')
 
-	if parenStart >= 0 && parenEnd > parenStart {
+	if parenStart >= 0 && parenEnd > parenStart && parenEnd == len(s)-1 {
 		name := s[:parenStart]
 		idx, err := strconv.Atoi(s[parenStart+1 : parenEnd])
 		if err != nil {
@@ -351,22 +361,25 @@ func parseFieldRef(s string) (int, int, error) {
 	parenStart := strings.IndexByte(s, '(')
 	parenEnd := strings.IndexByte(s, ')')
 
-	if parenStart >= 0 && parenEnd > parenStart {
+	if parenStart >= 0 {
+		if parenEnd != len(s)-1 || parenEnd <= parenStart {
+			return 0, -1, &ParseError{Code: ErrCodeInvalidPath, Msg: "invalid field index: '" + s + "'", SegmentIndex: -1}
+		}
 		fieldStr := s[:parenStart]
 		fIdx, err := strconv.Atoi(fieldStr)
 		if err != nil {
-			return 0, -1, &ParseError{Msg: "invalid field index: '" + s + "'"}
+			return 0, -1, &ParseError{Code: ErrCodeInvalidPath, Msg: "invalid field index: '" + s + "'", SegmentIndex: -1}
 		}
 		repIdx, err := strconv.Atoi(s[parenStart+1 : parenEnd])
-		if err != nil {
-			return 0, -1, &ParseError{Msg: "invalid field repetition index: '" + s + "'"}
+		if err != nil || repIdx < 0 {
+			return 0, -1, &ParseError{Code: ErrCodeInvalidPath, Msg: "invalid field repetition index: '" + s + "'", SegmentIndex: -1}
 		}
 		return fIdx, repIdx, nil
 	}
 
 	fIdx, err := strconv.Atoi(s)
 	if err != nil {
-		return 0, -1, &ParseError{Msg: "invalid field index: '" + s + "'"}
+		return 0, -1, &ParseError{Code: ErrCodeInvalidPath, Msg: "invalid field index: '" + s + "'", SegmentIndex: -1}
 	}
 	return fIdx, -1, nil
 }

@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-
-	"github.com/medparse/medparse"
 )
 
 func runValidate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -15,14 +13,19 @@ func runValidate(args []string, stdin io.Reader, stdout, stderr io.Writer) error
 
 	msgType := fs.String("type", "", "Explicit message type to validate (e.g. ADT_A01, ORU_R01; default: read from MSH-9)")
 	fields := fs.String("fields", "", "Comma-separated list of required field paths (e.g. 'PID-3,PID-5')")
+	pf := registerParseFlags(fs)
 
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, `Usage:
   medparse validate [options] [file]
 
 Options:
-  -type string    Expected message type (e.g. ADT_A01, ORU_R01; inferred from MSH-9 if omitted)
-  -fields string  Comma-separated list of required field paths (e.g. 'PID-3,PID-5.1')
+  -type string       Expected message type (e.g. ADT_A01, ORU_R01; inferred from MSH-9 if omitted)
+  -fields string     Comma-separated list of required field paths (e.g. 'PID-3,PID-5.1')
+  -strict-utf8       Reject inputs containing invalid UTF-8 bytes
+  -strict-escapes    Reject malformed or unrecognized HL7 escape sequences
+  -tz string         Default IANA timezone for timestamps without offsets
+  -max-bytes int     Maximum message size in bytes (0 uses default 10 MiB)
 
 Arguments:
   [file]          Path to HL7 file (reads from stdin if omitted or '-')
@@ -38,6 +41,11 @@ Examples:
 		return err
 	}
 
+	parser, err := pf.parser()
+	if err != nil {
+		return fmt.Errorf("invalid parser options: %w", err)
+	}
+
 	parsedArgs := fs.Args()
 	var filename string
 	if len(parsedArgs) >= 1 {
@@ -49,7 +57,7 @@ Examples:
 		return fmt.Errorf("failed to read input: %w", err)
 	}
 
-	msg, err := medparse.Parse(string(data))
+	msg, err := parser.ParseBytes(data)
 	if err != nil {
 		return fmt.Errorf("failed to parse HL7 message: %w", err)
 	}
